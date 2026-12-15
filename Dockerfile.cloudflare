@@ -1,0 +1,30 @@
+FROM --platform=$BUILDPLATFORM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS build
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf g++ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY dns32 ./dns32
+COPY dnscpu ./dnscpu
+COPY vendor ./vendor
+COPY programs ./programs
+COPY build-rv32.sh build-native.sh ./
+RUN ./build-rv32.sh && ./build-native.sh
+RUN python -m dns32.reference artifacts/rv32/doom-small.elf --checkpoint D_DoomLoop --checkpoint-hit 2 --output artifacts/tick-checkpoint
+RUN python -c 'from dns32.tables import records; from dns32.server import txt_record; f=open("artifacts/rv32/tables-v3.zone","w"); f.writelines(txt_record(n,v) for n,v in records()); f.close()'
+
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+RUN apt-get update && apt-get install -y --no-install-recommends bind9 knot g++ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=build /app/dns32 ./dns32
+COPY --from=build /app/dnscpu ./dnscpu
+COPY --from=build /app/vendor ./vendor
+COPY --from=build /app/artifacts ./artifacts
+COPY build-native.sh .
+RUN rm -f dns32/_fastwire*.so && ./build-native.sh && apt-get purge -y g++ && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+RUN ln -s tables-v3.zone artifacts/rv32/tables.zone && useradd --uid 10001 --create-home demo && chown -R demo:demo /app
+COPY cloudflare/entrypoint.py /entrypoint.py
+ENV DNSDEMO_EXECUTOR=direct PYTHONUNBUFFERED=1
+EXPOSE 8080
+ENTRYPOINT ["python", "/entrypoint.py"]

@@ -71,7 +71,7 @@ zone "rv.test" { type primary; file "machine.zone";
 class Server:
     def __init__(self,image,root=None,tables_path=None,log_path=None,backend="bind",threads=1):
         self.threads=threads
-        self.root=Path(root or tempfile.mkdtemp(prefix="dns32-",dir="/dev/shm"))
+        self.root=Path(root or tempfile.mkdtemp(prefix="dns32-",dir=os.environ.get("DNS32_TMPDIR","/dev/shm")))
         self.log_path=Path(log_path) if log_path else self.root/"named.log"
         prepare(self.root,image,tables_path)
         self.backend=backend
