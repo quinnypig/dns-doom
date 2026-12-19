@@ -5,3 +5,11 @@ artifacts
 *.pyc
 *.so
 *.log
+
+**/node_modules
+**/.wrangler
+
+**/.cloudflare
+**/.env*
+**/*.key
+**/*.token
