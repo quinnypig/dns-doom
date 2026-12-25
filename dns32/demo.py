@@ -1,5 +1,6 @@
 """Local browser demo. Each button starts a fresh, isolated real DNS computation."""
-import argparse,hmac,json,os,subprocess,threading,time,uuid
+import argparse,hmac,json,os,signal,subprocess,sys,tempfile,threading,time,uuid
+from contextlib import nullcontext
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
@@ -9,6 +10,8 @@ lock=threading.Lock();job=None
 ACCESS_TOKEN=os.environ.get('DNSDEMO_ACCESS_TOKEN','')
 SERVICE_ID=os.environ.get('DNSDEMO_SERVICE_ID','dnsdoom-demo')
 IMAGE=os.environ.get('DNSDEMO_IMAGE','dns32:local')
+EXECUTOR=os.environ.get('DNSDEMO_EXECUTOR','docker')
+if EXECUTOR not in ('docker','direct'):raise ValueError('Invalid DNSDEMO_EXECUTOR')
 
 def save_job(item):
     data={k:v for k,v in item.items() if k not in ('process','output','thread')}
@@ -54,19 +57,36 @@ def work(item,command):
 
 def run_job(item,command):
     out=item['output']
-    with (out/'console.log').open('w') as f:
+    scratch=(tempfile.TemporaryDirectory(prefix='dnsdoom-',dir=os.environ.get('DNS32_TMPDIR','/tmp'))
+             if EXECUTOR=='direct' else nullcontext(None))
+    with scratch as directory, (out/'console.log').open('w') as f:
+        env=os.environ.copy()
+        if directory:env['DNS32_TMPDIR']=directory
         with lock:
             if item['phase']=='stopped':return
-            process=subprocess.Popen(command,cwd=ROOT,stdout=f,stderr=subprocess.STDOUT)
+            process=subprocess.Popen(command,cwd=ROOT,stdout=f,stderr=subprocess.STDOUT,
+                                     env=env,start_new_session=EXECUTOR=='direct')
             item['process']=process
-        while process.poll() is None:
-            with lock:cancelled=item['phase']=='stopped'
-            if cancelled:
-                # Cancellation may arrive before Docker finishes creating the
-                # container. Retry until the CLI exits; don't leave a job behind.
-                subprocess.run(['docker','rm','-f',SERVICE_ID+'-'+item['id']],capture_output=True)
-            time.sleep(.1)
-        code=process.returncode
+        started=time.monotonic()
+        try:
+            while process.poll() is None:
+                with lock:cancelled=item['phase']=='stopped'
+                expired=time.monotonic()-started>2100
+                if cancelled or expired:
+                    if EXECUTOR=='direct':
+                        try:os.killpg(process.pid,signal.SIGKILL)
+                        except ProcessLookupError:pass
+                    else:
+                        subprocess.run(['docker','rm','-f',SERVICE_ID+'-'+item['id']],capture_output=True)
+                    if expired:
+                        with lock:item['error']='Computation exceeded the 35-minute wall-clock limit'
+                time.sleep(.1)
+            code=process.returncode
+        finally:
+            if EXECUTOR=='direct':
+                # Also reap BIND if the sequencer fails before entering its context.
+                try:os.killpg(process.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
     with lock:
         if item['phase']!='stopped':item['phase']='complete' if code==0 else 'failed'
         item['exit_code']=code;item['finished']=time.time()
@@ -88,10 +108,11 @@ def start(program,backend,fast):
                  '--network','none','--shm-size','4g','--memory','6g','--cpus','2','--pids-limit','256',
                  '--user',f'{os.getuid()}:{os.getgid()}','--mount',f'type=bind,src={ROOT},dst=/work',
                  '--mount',f'type=bind,src={live},dst=/live',IMAGE]
+        if EXECUTOR=='direct':command=[sys.executable,'-m','dns32']
         if program=='doom':
             command+=['artifacts/tick-checkpoint/program.elf','--checkpoint','artifacts/tick-checkpoint','--steps','3000000','--seconds','1800','--preview','5']
         else:command+=['artifacts/rv32/fibonacci.elf','--steps','1000','--seconds','60']
-        command+=['--server',backend,'--output','/live/'+ident]
+        command+=['--server',backend,'--output',str(out) if EXECUTOR=='direct' else '/live/'+ident]
         if fast:command+=['--client','native','--pipeline','--optimize','--packed','--blocks','--sequencer','native','--transport','udp','--commit-every','8']
         job={'id':ident,'program':program,'backend':backend,'fast':fast,'phase':'starting','started':time.time(),'output':out}
         save_job(job)

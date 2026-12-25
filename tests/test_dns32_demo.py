@@ -106,3 +106,17 @@ class LiveMountTests(unittest.TestCase):
         self.assertIn(f'type=bind,src={live},dst=/live',command)
         self.assertIn('/live/'+ident,command)
         import shutil;shutil.rmtree(demo.ROOT/'artifacts/live'/ident,ignore_errors=True)
+
+    def test_direct_run_writes_to_its_own_artifacts(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import dns32.demo as demo
+        commands=[]
+        with TemporaryDirectory() as tmp, patch.object(demo,'ROOT',Path(tmp)), \
+                patch.object(demo,'EXECUTOR','direct'),patch.object(demo,'job',None), \
+                patch.object(demo,'work',lambda job,command:commands.append(command)):
+            ident=demo.start('fibonacci','bind',True)
+            demo.job['thread'].join(2)
+            command=commands[0]
+            self.assertNotIn('docker',command)
+            self.assertEqual(command[command.index('--output')+1],str(Path(tmp)/'artifacts/live'/ident))
